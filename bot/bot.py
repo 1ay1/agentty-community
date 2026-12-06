@@ -377,6 +377,9 @@ async def _safe_edit(msg: discord.Message, **kw) -> None:
         pass
 
 
+_last_alert = -1e9   # owner alert when the agent stays down (once an hour)
+
+
 def feedback_view() -> discord.ui.View:
     v = discord.ui.View(timeout=None)
     v.add_item(Feedback("up"))
@@ -438,9 +441,16 @@ async def stream_answer(question: str, *, channel: discord.abc.Messageable,
                                  convo_key=key, model=model)
     except Exception as exc:
         pump_task.cancel()
+        print(f"answer failed after retry: {type(exc).__name__}: {exc}", flush=True)
         await _safe_edit(msg, content=(
-            f"\u26a0\ufe0f Something went wrong (`{type(exc).__name__}`). Try again in "
-            f"a moment, or browse the docs: <{DOCS_URL}>"))
+            "\u26a0\ufe0f I couldn't reach my brain just now, so the maintainer has been pinged. "
+            f"Meanwhile the docs are at <{DOCS_URL}>"))
+        global _last_alert
+        if time.monotonic() - _last_alert > 3600:
+            _last_alert = time.monotonic()
+            await client.notify(
+                f"\U0001f6a8 The bot's agent failed even after restarting: `{clip(str(exc), 300)}`\n"
+                "If it says the login was revoked or expired, run `agentty login` on the server.")
         return
     finally:
         pump_task.cancel()

@@ -48,7 +48,9 @@ ACP_WORKSPACE = os.environ.get("ACP_WORKSPACE", "/home/ayush/projects/agentty")
 # needs judgement (debugging, "is he right?", design, multi-step reasoning) and
 # every owner conversation. Routing happens in the bot (free, local heuristics).
 ACP_MODEL = os.environ.get("ACP_MODEL", "claude-haiku-4-5")
-ACP_SMART_MODEL = os.environ.get("ACP_SMART_MODEL", "claude-sonnet-5-5")
+# Cost: the cheapest model answers everything by default. Set ACP_SMART_MODEL
+# (e.g. claude-sonnet-5-5) to route judgement calls to a stronger one again.
+ACP_SMART_MODEL = os.environ.get("ACP_SMART_MODEL") or ACP_MODEL
 # Per-question wall-clock ceiling — generous, a real turn reads several files.
 ACP_TIMEOUT = float(os.environ.get("ACP_TIMEOUT", "180"))
 # When a warm session's context passes this fraction of the model window, we
@@ -391,6 +393,42 @@ class AcpBrain:
     # ── public API ───────────────────────────────────────────────────────
     async def ask(self, question: str, on_update=None, on_tool=None,
                   convo_key: str = "global", model: str | None = None) -> str:
+        """Ask, and heal on failure: any error (a revoked OAuth token, a dead
+        or wedged agent process, a transport hiccup) restarts `agentty acp`,
+        which re-reads the current login from disk, and retries once."""
+        try:
+            return await self._ask_once(question, on_update, on_tool, convo_key, model)
+        except Exception as exc:
+            print(f"acp_brain[{self.home or 'owner'}]: {type(exc).__name__}: {exc} — restarting agent, retrying",
+                  flush=True)
+            async with self._lock:
+                await self.restart()
+            return await self._ask_once(question, on_update, on_tool, convo_key, model)
+
+    async def restart(self) -> None:
+        """Kill the agent process; the next ask spawns a fresh one (and with
+        it a fresh read of credentials). Every session dies with it."""
+        await self.close()
+        if self._proc is not None:
+            try:
+                await asyncio.wait_for(self._proc.wait(), 5)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except ProcessLookupError:
+                    pass
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError("agent restarted"))
+        self._pending.clear()
+        self._sessions.clear()
+        self._sid_key.clear()
+        self._model.clear()
+        self._usage.clear()
+        self._proc = None
+
+    async def _ask_once(self, question: str, on_update, on_tool, convo_key: str,
+                        model: str | None) -> str:
         """Ask the agent a question; return its answer text (may raise).
 
         ``on_update(str)`` — called with the growing answer as chunks stream in.
