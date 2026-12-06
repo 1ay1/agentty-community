@@ -390,61 +390,28 @@ def feedback_view() -> discord.ui.View:
 async def stream_answer(question: str, *, channel: discord.abc.Messageable,
                         reply_to: discord.Message | None, key: str,
                         author: discord.abc.User, model: str | None = None) -> None:
-    """Ask the agent and live-edit ONE message as the answer streams in, with a
-    subtext line showing what the agent is reading. Then settle into the final
-    chunked answer with 👍/👎."""
-    st = {"text": "", "tool": "", "tools": 0, "dirty": False}
-
-    def on_update(full: str) -> None:
-        st["text"] = full
-        st["dirty"] = True
-
-    def on_tool(title: str) -> None:
-        if title != st["tool"]:
-            st["tools"] += 1
-        st["tool"] = title
-        st["dirty"] = True
-
+    """Answer the way a person in the channel would: "typing…" while the
+    agent works, then a plain reply. No placeholder, no live edits, no
+    footer, no buttons."""
     b = brain_for(author)
     if not is_owner(author):
         key = "pub:" + key       # never share a session with the owner brain
         record_usage(author.id, model or ACP_MODEL)
-    busy = b._lock.locked()
-    first = "-# \u23f3 queued behind another question…" if busy else "-# \U0001f9e0 thinking…"
-    if reply_to is not None:
-        msg = await reply_to.reply(first, mention_author=False)
-    else:
-        msg = await channel.send(first)
 
-    def preview() -> str:
-        raw = st["text"][:1800]
-        shown = md_for_discord(raw)
-        if shown.count("```") % 2:
-            shown += "\n```"
-        activity = f"-# \U0001f50e {clip(st['tool'], 90)}" if st["tool"] else "-# \U0001f9e0 thinking…"
-        if not shown:
-            return activity
-        return f"{shown} \u258c\n{activity}"[:2000]
+    async def send(text: str, first: bool) -> discord.Message | None:
+        try:
+            if first and reply_to is not None:
+                return await reply_to.reply(text, mention_author=False, suppress_embeds=True)
+            return await channel.send(text, suppress_embeds=True)
+        except discord.HTTPException:
+            return None
 
-    async def pump() -> None:
-        while True:
-            await asyncio.sleep(1.6)
-            if st["dirty"]:
-                st["dirty"] = False
-                await _safe_edit(msg, content=preview())
-
-    pump_task = asyncio.create_task(pump())
-    t0 = time.monotonic()
     try:
         async with channel.typing():
-            answer = await b.ask(question, on_update=on_update, on_tool=on_tool,
-                                 convo_key=key, model=model)
+            answer = await b.ask(question, convo_key=key, model=model)
     except Exception as exc:
-        pump_task.cancel()
         print(f"answer failed after retry: {type(exc).__name__}: {exc}", flush=True)
-        await _safe_edit(msg, content=(
-            "\u26a0\ufe0f I couldn't reach my brain just now, so the maintainer has been pinged. "
-            f"Meanwhile the docs are at <{DOCS_URL}>"))
+        await send(f"sorry, I'm having trouble answering right now. the docs might help: <{DOCS_URL}>", True)
         global _last_alert
         if time.monotonic() - _last_alert > 3600:
             _last_alert = time.monotonic()
@@ -452,36 +419,18 @@ async def stream_answer(question: str, *, channel: discord.abc.Messageable,
                 f"\U0001f6a8 The bot's agent failed even after restarting: `{clip(str(exc), 300)}`\n"
                 "If it says the login was revoked or expired, run `agentty login` on the server.")
         return
-    finally:
-        pump_task.cancel()
     touch_convo(key, b)
 
     answer = (answer or "").strip()
     if not answer:
-        await _safe_edit(msg, content=f"I didn't get an answer. Docs: <{DOCS_URL}>")
+        await send(f"not sure, sorry. the docs might have it: <{DOCS_URL}>", True)
         return
 
-    secs = time.monotonic() - t0
-    foot = f"\n-# \U0001f50e checked the source in {secs:.0f}s · reply to keep going" if st["tools"] \
-        else "\n-# reply to keep going"
-    pieces = chunk(md_for_discord(answer), limit=2000 - len(foot))
-    pieces[-1] += foot
-    view = feedback_view()
-    if len(pieces) == 1:
-        await _safe_edit(msg, content=pieces[0], view=view)
-        last = msg
-    else:
-        await _safe_edit(msg, content=pieces[0])
-        last = msg
-        for i, extra in enumerate(pieces[1:], 1):
-            try:
-                kw = {"view": view} if i == len(pieces) - 1 else {}
-                last = await asyncio.wait_for(channel.send(content=extra, **kw), timeout=15)
-            except (discord.HTTPException, asyncio.TimeoutError):
-                pass
-            await asyncio.sleep(0.3)
-    for m in {msg.id, last.id}:
-        remember_answer(m, key, question)
+    for i, piece in enumerate(chunk(md_for_discord(answer))):
+        sent = await send(piece, i == 0)
+        if sent is not None:
+            remember_answer(sent.id, key, question)
+        await asyncio.sleep(0.4)
 
 
 class Feedback(discord.ui.DynamicItem[discord.ui.Button], template=r"fb:(?P<v>up|down)"):
@@ -1317,11 +1266,14 @@ async def on_message(message: discord.Message) -> None:
                            and message.reference.resolved.author.id == client.user.id)
     question = strip_mentions(message.content)
 
-    # #help: top-level posts get a thread + an answer.
-    if chname == CH_HELP and not isinstance(ch, discord.Thread) and not replying_to_bot and question:
-        if not await public_gate(message, question):
+    # #help: every question gets an answer, as a plain reply (no thread).
+    if chname == CH_HELP and not isinstance(ch, discord.Thread) and not (mentioned or replying_to_bot) and question:
+        if canned_reply(question) or not await public_gate(message, question):
             return
-        await handle_help_post(message)
+        key = convo_key_for(message)
+        model = pick_model(message, question, key)
+        q = await with_context(message, question, key)
+        await stream_answer(q, channel=ch, reply_to=message, key=key, author=message.author, model=model)
         return
 
     # Inside a #help thread: keep helping the asker until another human steps in.
