@@ -83,7 +83,7 @@ PREAMBLE = (
     "answers 'what/who/when'; use tools only for what it can't — targeted grep "
     "with a tight path, read only the needed slice, stop as soon as you know. "
     "Most answers need 0–4 tool calls. Read-only: never edit or run commands.\n\n"
-    "Write for Discord: direct, specific, no filler, no preamble, no 'great "
+    "Write for Discord: no markdown tables (Discord can't draw them; use bullet lists like `- `Ctrl+K` — command palette`), direct, specific, no filler, no preamble, no 'great "
     "question'. Compact markdown, fenced code for commands. As short as the "
     "question allows; go deep only when it needs it.\n\n"
 )

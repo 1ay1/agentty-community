@@ -166,23 +166,23 @@ def _strip_inline_md(s: str) -> str:
 
 
 def _render_table(rows: list[str]) -> str:
-    grid = []
-    for r in rows:
-        if _TABLE_SEP.match(r) and "-" in r:
-            continue
-        grid.append([_strip_inline_md(c) for c in _split_row(r)])
-    if not grid:
-        return ""
-    ncol = max(len(r) for r in grid)
-    for r in grid:
-        r += [""] * (ncol - len(r))
-    widths = [max(len(r[c]) for r in grid) for c in range(ncol)]
+    """A GFM table as a Discord bullet list: `- **first** — rest · rest`.
+    Discord can't draw tables, and an aligned code block of dashes reads
+    badly (worst of all in a thread's one-line preview)."""
+    grid = [_split_row(r) for r in rows if not (_TABLE_SEP.match(r) and "-" in r)]
+    if len(grid) < 2:
+        return "\n".join(rows)
+    body = grid[1:]                                    # the header row is implied
     out = []
-    for i, r in enumerate(grid):
-        out.append("  ".join(r[c].ljust(widths[c]) for c in range(ncol)).rstrip())
-        if i == 0:
-            out.append("  ".join("-" * widths[c] for c in range(ncol)))
-    return "```\n" + "\n".join(out) + "\n```"
+    for r in body:
+        cells = [c for c in r if c.strip()]
+        if not cells:
+            continue
+        first = cells[0]
+        lead = first if first.startswith(("`", "**")) else f"**{_strip_inline_md(first)}**"
+        rest = " · ".join(cells[1:])
+        out.append(f"- {lead}" + (f" — {rest}" if rest else ""))
+    return "\n".join(out)
 
 
 def md_for_discord(text: str) -> str:
@@ -897,7 +897,9 @@ async def help_thread_asker(thread: discord.Thread) -> int | None:
 
 
 async def handle_help_post(message: discord.Message) -> None:
-    title = clip(re.sub(r"\s+", " ", message.clean_content), 90) or "help"
+    plain = strip_mentions(message.content)
+    plain = re.sub(r"<[@#&!]*\d+>", "", plain)            # other mentions
+    title = clip(re.sub(r"\s+", " ", plain).strip(), 90) or "help"
     try:
         thread = await message.create_thread(name=title, auto_archive_duration=1440)
     except discord.HTTPException:
